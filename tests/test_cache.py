@@ -1,0 +1,262 @@
+import os
+from types import SimpleNamespace
+
+import pytest
+from huggingface_hub.errors import CacheNotFound
+
+import hfcache.cache as cache_mod
+from hfcache.cache import (
+    CacheEntry,
+    blob_bytes,
+    find_snapshot,
+    free_bytes,
+    list_cache,
+    repo_folder,
+)
+
+from conftest import make_cached_repo
+
+
+def test_repo_folder_naming():
+    assert repo_folder("model", "Qwen/Qwen3.6-27B") == "models--Qwen--Qwen3.6-27B"
+    assert repo_folder("dataset", "foo/bar") == "datasets--foo--bar"
+
+
+def test_find_snapshot_follows_refs_main(tmp_path):
+    make_cached_repo(
+        tmp_path, "model", "Qwen/Qwen3.6-27B", ["aaa", "bbb"], ref_main="aaa"
+    )
+    repo_type, snapshot = find_snapshot(tmp_path, "Qwen/Qwen3.6-27B")
+    assert repo_type == "model"
+    assert snapshot == (
+        tmp_path / "models--Qwen--Qwen3.6-27B" / "snapshots" / "aaa"
+    )
+
+
+def test_find_snapshot_stale_ref_falls_back_to_newest(tmp_path):
+    folder = make_cached_repo(
+        tmp_path, "model", "org/name", ["old", "new"], ref_main="gone"
+    )
+    snapshots = folder / "snapshots"
+    os.utime(snapshots / "old", (1000, 1000))
+    os.utime(snapshots / "new", (2000, 2000))
+    assert find_snapshot(tmp_path, "org/name") == (
+        "model",
+        snapshots / "new",
+    )
+
+
+def test_find_snapshot_no_refs_picks_newest(tmp_path):
+    folder = make_cached_repo(tmp_path, "model", "org/name", ["a", "b"])
+    snapshots = folder / "snapshots"
+    os.utime(snapshots / "a", (2000, 2000))
+    os.utime(snapshots / "b", (1000, 1000))
+    assert find_snapshot(tmp_path, "org/name") == ("model", snapshots / "a")
+
+
+def test_find_snapshot_missing_repo(tmp_path):
+    assert find_snapshot(tmp_path, "org/name") is None
+
+
+def test_find_snapshot_nonexistent_cache_dir(tmp_path):
+    assert find_snapshot(tmp_path / "no-such-cache", "org/name") is None
+
+
+def test_find_snapshot_unreadable_ref_falls_back(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    make_cached_repo(tmp_path, "model", "org/name", ["abc"], ref_main="abc")
+
+    def deny_read(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "read_text", deny_read)
+    repo_type, snapshot = find_snapshot(tmp_path, "org/name")
+    assert snapshot.name == "abc"
+
+
+def test_find_snapshot_empty_ref_never_returns_snapshots_dir(tmp_path):
+    folder = make_cached_repo(tmp_path, "model", "org/name", ["abc"])
+    refs = folder / "refs"
+    refs.mkdir()
+    (refs / "main").write_text("\n")
+    repo_type, snapshot = find_snapshot(tmp_path, "org/name")
+    assert snapshot == folder / "snapshots" / "abc"
+
+
+def test_find_snapshot_ignores_stray_files_in_snapshots(tmp_path):
+    folder = make_cached_repo(tmp_path, "model", "org/name", ["abc"])
+    (folder / "snapshots" / "stray.txt").write_text("not a snapshot")
+    assert find_snapshot(tmp_path, "org/name") == (
+        "model",
+        folder / "snapshots" / "abc",
+    )
+
+
+def test_find_snapshot_only_stray_files(tmp_path):
+    folder = make_cached_repo(tmp_path, "model", "org/name", [])
+    (folder / "snapshots" / "stray.txt").write_text("not a snapshot")
+    assert find_snapshot(tmp_path, "org/name") is None
+
+
+def test_find_snapshot_model_wins_when_both_types_cached(tmp_path):
+    make_cached_repo(tmp_path, "model", "org/dual", ["mmm"], ref_main="mmm")
+    make_cached_repo(tmp_path, "dataset", "org/dual", ["ddd"], ref_main="ddd")
+    repo_type, snapshot = find_snapshot(tmp_path, "org/dual")
+    assert repo_type == "model"
+    assert snapshot.name == "mmm"
+    repo_type, snapshot = find_snapshot(tmp_path, "org/dual", repo_type="dataset")
+    assert repo_type == "dataset"
+    assert snapshot.name == "ddd"
+
+
+def test_find_snapshot_empty_snapshots_dir(tmp_path):
+    make_cached_repo(tmp_path, "model", "org/name", [])
+    assert find_snapshot(tmp_path, "org/name") is None
+
+
+def test_find_snapshot_falls_back_to_dataset(tmp_path):
+    make_cached_repo(tmp_path, "dataset", "org/corpus", ["ccc"], ref_main="ccc")
+    repo_type, snapshot = find_snapshot(tmp_path, "org/corpus")
+    assert repo_type == "dataset"
+    assert snapshot.name == "ccc"
+
+
+def test_find_snapshot_explicit_type_only_checks_that_type(tmp_path):
+    make_cached_repo(tmp_path, "dataset", "org/corpus", ["ccc"], ref_main="ccc")
+    assert find_snapshot(tmp_path, "org/corpus", repo_type="model") is None
+    assert find_snapshot(tmp_path, "org/corpus", repo_type="dataset") is not None
+
+
+def _revision(refs, snapshot_path, last_modified=0):
+    return SimpleNamespace(
+        refs=frozenset(refs),
+        snapshot_path=snapshot_path,
+        last_modified=last_modified,
+    )
+
+
+def _repo(repo_type, repo_id, size, revisions):
+    return SimpleNamespace(
+        repo_type=repo_type,
+        repo_id=repo_id,
+        size_on_disk_str=size,
+        revisions=list(revisions),
+    )
+
+
+def test_list_cache_prefers_main_ref(tmp_path, monkeypatch):
+    repos = [
+        _repo(
+            "model",
+            "org/name",
+            "1.2G",
+            [
+                _revision(["main"], "/cache/snap-main", last_modified=1),
+                _revision([], "/cache/snap-detached", last_modified=2),
+            ],
+        )
+    ]
+    monkeypatch.setattr(
+        cache_mod, "scan_cache_dir", lambda d: SimpleNamespace(repos=repos, warnings=[])
+    )
+    assert list_cache(tmp_path) == (
+        [CacheEntry("model", "org/name", "1.2G", "/cache/snap-main")],
+        [],
+    )
+
+
+def test_list_cache_no_main_ref_uses_latest(tmp_path, monkeypatch):
+    repos = [
+        _repo(
+            "dataset",
+            "org/corpus",
+            "3.0M",
+            [
+                _revision([], "/cache/older", last_modified=1),
+                _revision([], "/cache/newer", last_modified=2),
+            ],
+        )
+    ]
+    monkeypatch.setattr(
+        cache_mod, "scan_cache_dir", lambda d: SimpleNamespace(repos=repos, warnings=[])
+    )
+    assert list_cache(tmp_path) == (
+        [CacheEntry("dataset", "org/corpus", "3.0M", "/cache/newer")],
+        [],
+    )
+
+
+def test_list_cache_skips_repo_without_revisions(tmp_path, monkeypatch):
+    repos = [_repo("model", "org/empty", "0B", [])]
+    monkeypatch.setattr(
+        cache_mod, "scan_cache_dir", lambda d: SimpleNamespace(repos=repos, warnings=[])
+    )
+    assert list_cache(tmp_path) == ([], [])
+
+
+def test_list_cache_sorted(tmp_path, monkeypatch):
+    repos = [
+        _repo("model", "zzz/last", "1G", [_revision(["main"], "/c/z")]),
+        _repo("dataset", "aaa/first", "1G", [_revision(["main"], "/c/a")]),
+    ]
+    monkeypatch.setattr(
+        cache_mod, "scan_cache_dir", lambda d: SimpleNamespace(repos=repos, warnings=[])
+    )
+    entries, warnings = list_cache(tmp_path)
+    assert [e.repo_id for e in entries] == ["aaa/first", "zzz/last"]
+    assert warnings == []
+
+
+def test_list_cache_missing_cache_dir(tmp_path, monkeypatch):
+    def raise_not_found(d):
+        raise CacheNotFound("no cache", cache_dir=d)
+
+    monkeypatch.setattr(cache_mod, "scan_cache_dir", raise_not_found)
+    assert list_cache(tmp_path) == ([], [])
+
+
+def test_blob_bytes_sums_blob_files(tmp_path):
+    blobs = tmp_path / "models--org--name" / "blobs"
+    blobs.mkdir(parents=True)
+    (blobs / "aaa").write_bytes(b"x" * 100)
+    (blobs / "bbb.incomplete").write_bytes(b"x" * 50)
+    assert blob_bytes(tmp_path, "model", "org/name") == 150
+
+
+def test_blob_bytes_zero_when_repo_not_cached(tmp_path):
+    assert blob_bytes(tmp_path, "model", "org/name") == 0
+
+
+def test_blob_bytes_skips_files_that_vanish_mid_scan(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    blobs = tmp_path / "models--org--name" / "blobs"
+    blobs.mkdir(parents=True)
+    (blobs / "aaa").write_bytes(b"x" * 100)
+
+    def deny_stat(self, *args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(Path, "stat", deny_stat)
+    assert blob_bytes(tmp_path, "model", "org/name") == 0
+
+
+def test_free_bytes_existing_dir(tmp_path):
+    free = free_bytes(tmp_path)
+    assert isinstance(free, int)
+    assert free > 0
+
+
+def test_free_bytes_walks_up_to_existing_ancestor(tmp_path):
+    assert free_bytes(tmp_path / "not" / "yet" / "created") == free_bytes(
+        tmp_path
+    )
+
+
+def test_free_bytes_none_on_oserror(tmp_path, monkeypatch):
+    def deny_usage(path):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(cache_mod.shutil, "disk_usage", deny_usage)
+    assert free_bytes(tmp_path) is None
