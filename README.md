@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="hfcache — a terminal tile with the last output line highlighted" width="300">
+</p>
+
 # hfcache
 
 Cache a HuggingFace model or dataset and print the **exact snapshot path** — the
@@ -111,6 +115,15 @@ pytest          # enforces 100% coverage
 
 As with a regular install, this goes into the currently active Python
 environment; activate the one you want first.
+
+## About the author
+
+Created by [Wayne Workman](https://github.com/wayneworkman)
+
+[![Blog](https://img.shields.io/badge/Blog-wayne.theworkmans.us-blue)](https://wayne.theworkmans.us/)
+[![GitHub](https://img.shields.io/badge/GitHub-wayneworkman-181717?logo=github)](https://github.com/wayneworkman)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-Wayne_Workman-0077B5?logo=linkedin)](https://www.linkedin.com/in/wayne-workman-a8b37b353/)
+[![SpinnyLights](https://img.shields.io/badge/SpinnyLights-wayneworkman-764ba2)](https://spinnylights.com/wayneworkman)
 
 ## License
 
