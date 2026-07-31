@@ -17,7 +17,7 @@ from .download import (
     HfcacheError,
     detect_repo_type,
     download,
-    repo_download_size,
+    repo_metadata,
 )
 
 COMMANDS = {"get", "path", "ls"}
@@ -204,14 +204,13 @@ def format_bytes(count: float) -> str:
 
 
 def _space_note(
-    cache_dir: Path, repo_id: str, repo_type: str
+    cache_dir: Path, repo_id: str, repo_type: str, total: "int | None"
 ) -> "tuple[str, str | None]":
     """(stderr note, error) for the pre-download disk-space check.
 
-    Best-effort: when the repo size or free space can't be determined the
-    check is skipped rather than blocking the download.
+    Best-effort: when the repo size (total) or free space can't be
+    determined the check is skipped rather than blocking the download.
     """
-    total = repo_download_size(repo_id, repo_type)
     if total is None:
         return "", None
     remaining = max(0, total - blob_bytes(cache_dir, repo_type, repo_id))
@@ -231,10 +230,20 @@ def _space_note(
 def _cmd_get(
     cache_dir: Path, repo_id: str, repo_type: "str | None", force: bool = False
 ) -> int:
+    requested = repo_id
     try:
         if repo_type is None:
-            repo_type = detect_repo_type(repo_id)
-        note, space_error = _space_note(cache_dir, repo_id, repo_type)
+            repo_type, repo_id = detect_repo_type(repo_id)
+        canonical, total = repo_metadata(repo_id, repo_type)
+        if canonical:
+            repo_id = canonical
+        if repo_id != requested:
+            print(
+                f"warning: {requested} is known on the Hub as {repo_id}; "
+                "using the canonical id to avoid a duplicate cache folder",
+                file=sys.stderr,
+            )
+        note, space_error = _space_note(cache_dir, repo_id, repo_type, total)
         if space_error and not force:
             print(f"error: {space_error}", file=sys.stderr)
             return 1

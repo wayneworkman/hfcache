@@ -8,8 +8,11 @@ dynamic = ["version"]
 description = "Cache a HuggingFace model or dataset and print the exact snapshot path, using your existing HF configuration."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.9"
-dependencies = ["huggingface_hub>=0.34"]
+requires-python = ">=3.10"
+# huggingface_hub switched from requests to httpx in 1.0; the error handling
+# in download.py catches httpx exceptions, so older hub versions would fail
+# with raw tracebacks. httpx is imported directly, so declare it too.
+dependencies = ["huggingface_hub>=1.0", "httpx"]
 
 [project.urls]
 Homepage = "https://github.com/wayneworkman/hfcache"
@@ -30,3 +33,4 @@ addopts = "--cov=hfcache --cov-report=term-missing --cov-fail-under=100"
 
 [tool.coverage.run]
 source = ["hfcache"]
+branch = true

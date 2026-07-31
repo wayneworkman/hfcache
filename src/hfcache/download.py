@@ -9,6 +9,7 @@ from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import (
     GatedRepoError,
     HfHubHTTPError,
+    LocalEntryNotFoundError,
     OfflineModeIsEnabled,
     RepositoryNotFoundError,
 )
@@ -43,6 +44,14 @@ def _hub_error_message(repo_id: str, exc: Exception) -> str:
     return f"the Hub returned an error for {repo_id}: {exc}"
 
 
+def _local_miss_message(repo_id: str, exc: Exception) -> str:
+    return (
+        f"{repo_id} is not fully cached locally and the Hub could not be "
+        f"reached to download the rest ({exc}); `hfcache ls` shows what is "
+        "cached"
+    )
+
+
 def _offline_message(repo_id: str) -> str:
     return (
         "offline mode is enabled (HF_HUB_OFFLINE is set); "
@@ -51,13 +60,20 @@ def _offline_message(repo_id: str) -> str:
     )
 
 
-def detect_repo_type(repo_id: str) -> str:
-    """Ask the Hub whether repo_id is a model or a dataset."""
+def detect_repo_type(repo_id: str) -> "tuple[str, str]":
+    """Ask the Hub whether repo_id is a model or a dataset.
+
+    Returns (repo_type, canonical_repo_id). The Hub resolves repo ids
+    case-insensitively (and follows renames), but the local cache layout is
+    case-sensitive — caching under the id as typed instead of the Hub's
+    canonical id would create a second cache folder and re-download
+    everything.
+    """
     api = HfApi()
     for repo_type in ("model", "dataset"):
         try:
-            api.repo_info(repo_id, repo_type=repo_type)
-            return repo_type
+            info = api.repo_info(repo_id, repo_type=repo_type)
+            return repo_type, getattr(info, "id", None) or repo_id
         except GatedRepoError as exc:
             raise HfcacheError(_gated_message(repo_id, repo_type)) from exc
         except RepositoryNotFoundError:
@@ -71,19 +87,22 @@ def detect_repo_type(repo_id: str) -> str:
     raise HfcacheError(_not_found_message(repo_id))
 
 
-def repo_download_size(repo_id: str, repo_type: str) -> "int | None":
-    """Total size in bytes of every file in the repo, or None if unknown.
+def repo_metadata(
+    repo_id: str, repo_type: str
+) -> "tuple[str | None, int | None]":
+    """(canonical_repo_id, total_download_size_bytes) from the Hub.
 
-    Best-effort: any failure here must not block the download itself, which
-    reports its own (friendlier) errors.
+    Best-effort: (None, None) when the Hub can't be consulted — any failure
+    here must not block the download itself, which reports its own
+    (friendlier) errors. The size is None when the Hub doesn't report one.
     """
     api = HfApi()
     try:
         info = api.repo_info(repo_id, repo_type=repo_type, files_metadata=True)
     except Exception:
-        return None
+        return None, None
     total = sum(sibling.size or 0 for sibling in (info.siblings or []))
-    return total or None
+    return getattr(info, "id", None) or repo_id, total or None
 
 
 def download(repo_id: str, repo_type: str, cache_dir: Path) -> str:
@@ -104,6 +123,12 @@ def download(repo_id: str, repo_type: str, cache_dir: Path) -> str:
     # must be caught before the filesystem handler below.
     except OfflineModeIsEnabled as exc:
         raise HfcacheError(_offline_message(repo_id)) from exc
+    # A cache miss while the Hub is unreachable (offline mode or a network
+    # failure mid-lookup) surfaces as LocalEntryNotFoundError, which
+    # subclasses FileNotFoundError — without this clause it would be
+    # misreported as a filesystem write error.
+    except LocalEntryNotFoundError as exc:
+        raise HfcacheError(_local_miss_message(repo_id, exc)) from exc
     except OSError as exc:
         raise HfcacheError(
             f"filesystem error while writing to {cache_dir}: {exc}"

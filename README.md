@@ -64,8 +64,14 @@ hfcache ls                                # everything in the cache, with paths
 
 Paste whatever you have: plain repo ids, browser URLs (including
 `/tree/...`/`/blob/...` pages and query strings), git clone URLs, and
-`hf://` URIs all normalize to the right repo. With `HF_HUB_OFFLINE=1` set,
-`hfcache path` keeps working and network commands fail with a clear message.
+`hf://` URIs all normalize to the right repo. Casing doesn't matter either:
+the Hub resolves repo ids case-insensitively but the cache layout does not,
+so hfcache adopts the Hub's canonical id (with a warning when it differs) —
+`hfcache qwen/qwen3.6-27B` reuses the cache entry for `Qwen/Qwen3.6-27B`
+instead of downloading a 52 GB duplicate into a second folder, and
+`hfcache path` matches cached repos case-insensitively. With
+`HF_HUB_OFFLINE=1` set, `hfcache path` keeps working and network commands
+fail with a clear message.
 
 The intended workflow:
 
@@ -92,7 +98,7 @@ Gated/private repos authenticate via your existing `HF_TOKEN` (or a saved
 - macOS
 - Windows
 
-Anywhere Python ≥ 3.9 and `huggingface_hub` run.
+Anywhere Python ≥ 3.10 and `huggingface_hub` ≥ 1.0 run.
 
 ## Development
 

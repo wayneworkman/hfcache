@@ -110,6 +110,59 @@ def test_find_snapshot_model_wins_when_both_types_cached(tmp_path):
     assert snapshot.name == "ddd"
 
 
+def test_find_snapshot_case_insensitive_fallback(tmp_path, case_sensitive_fs):
+    # `hfcache path` is offline and cannot ask the Hub for canonical casing:
+    # a repo cached as models--Qwen--X must be found when asked for as qwen/x.
+    make_cached_repo(
+        tmp_path, "model", "Qwen/Qwen3.6-27B", ["abc"], ref_main="abc"
+    )
+    repo_type, snapshot = find_snapshot(tmp_path, "qwen/qwen3.6-27b")
+    assert repo_type == "model"
+    assert snapshot == (
+        tmp_path / "models--Qwen--Qwen3.6-27B" / "snapshots" / "abc"
+    )
+
+
+def test_find_snapshot_exact_case_wins_over_variant(tmp_path, case_sensitive_fs):
+    make_cached_repo(tmp_path, "model", "org/NAME", ["upper"], ref_main="upper")
+    make_cached_repo(tmp_path, "model", "org/name", ["lower"], ref_main="lower")
+    assert find_snapshot(tmp_path, "org/name")[1].name == "lower"
+    assert find_snapshot(tmp_path, "org/NAME")[1].name == "upper"
+
+
+def test_find_snapshot_case_fallback_pick_is_deterministic(
+    tmp_path, case_sensitive_fs
+):
+    # Neither variant matches exactly; sorted() makes the pick stable
+    # (uppercase sorts before lowercase in ASCII) instead of depending on
+    # directory iteration order.
+    make_cached_repo(tmp_path, "model", "org/NAME", ["upper"], ref_main="upper")
+    make_cached_repo(tmp_path, "model", "org/name", ["lower"], ref_main="lower")
+    repo_type, snapshot = find_snapshot(tmp_path, "org/Name")
+    assert snapshot.name == "upper"
+
+
+def test_find_snapshot_case_fallback_respects_type(tmp_path):
+    make_cached_repo(tmp_path, "dataset", "Org/Corpus", ["ccc"], ref_main="ccc")
+    assert find_snapshot(tmp_path, "org/corpus", repo_type="model") is None
+    repo_type, snapshot = find_snapshot(
+        tmp_path, "org/corpus", repo_type="dataset"
+    )
+    assert repo_type == "dataset"
+    assert snapshot.name == "ccc"
+
+
+def test_find_snapshot_case_fallback_skips_snapshotless_variant(
+    tmp_path, case_sensitive_fs
+):
+    # models--org--NAME sorts before models--org--name but has no snapshots;
+    # the fallback must keep scanning instead of giving up on it.
+    make_cached_repo(tmp_path, "model", "org/NAME", [])
+    make_cached_repo(tmp_path, "model", "org/name", ["abc"], ref_main="abc")
+    repo_type, snapshot = find_snapshot(tmp_path, "org/Name")
+    assert snapshot.name == "abc"
+
+
 def test_find_snapshot_empty_snapshots_dir(tmp_path):
     make_cached_repo(tmp_path, "model", "org/name", [])
     assert find_snapshot(tmp_path, "org/name") is None

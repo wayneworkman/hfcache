@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          # One leg per extra OS. Their default filesystems are
+          # case-insensitive, so the case-variant cache tests skip themselves
+          # there — relax the 100% coverage gate on these legs only.
+          - os: macos-latest
+            python-version: "3.13"
+            cov-args: --cov-fail-under=0
+          - os: windows-latest
+            python-version: "3.13"
+            cov-args: --cov-fail-under=0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[dev]"
+      - run: pytest ${{ matrix.cov-args }}

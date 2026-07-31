@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import httpx
 import pytest
 from huggingface_hub.errors import (
@@ -11,7 +13,7 @@ from hfcache.download import (
     HfcacheError,
     detect_repo_type,
     download,
-    repo_download_size,
+    repo_metadata,
 )
 
 
@@ -43,7 +45,7 @@ def _install_api(monkeypatch, outcomes):
 
 def test_detect_model(monkeypatch):
     api = _install_api(monkeypatch, {"model": object()})
-    assert detect_repo_type("org/name") == "model"
+    assert detect_repo_type("org/name") == ("model", "org/name")
     assert api.calls == [("org/name", "model")]
 
 
@@ -52,8 +54,20 @@ def test_detect_dataset_after_model_miss(monkeypatch):
         monkeypatch,
         {"model": _http_error(RepositoryNotFoundError, "nope"), "dataset": object()},
     )
-    assert detect_repo_type("org/corpus") == "dataset"
+    assert detect_repo_type("org/corpus") == ("dataset", "org/corpus")
     assert api.calls == [("org/corpus", "model"), ("org/corpus", "dataset")]
+
+
+def test_detect_adopts_hub_canonical_id(monkeypatch):
+    # The Hub resolves ids case-insensitively; the id it reports back is the
+    # canonical one and is what everything downstream must cache under.
+    _install_api(
+        monkeypatch, {"model": SimpleNamespace(id="Qwen/Qwen3.6-27B")}
+    )
+    assert detect_repo_type("qwen/qwen3.6-27b") == (
+        "model",
+        "Qwen/Qwen3.6-27B",
+    )
 
 
 def test_detect_gated_model(monkeypatch):
@@ -101,8 +115,6 @@ class MetaApi:
 
 
 def _sibling(size):
-    from types import SimpleNamespace
-
     return SimpleNamespace(size=size)
 
 
@@ -112,36 +124,41 @@ def _install_meta_api(monkeypatch, result):
     return api
 
 
-def test_repo_download_size_sums_files(monkeypatch):
-    from types import SimpleNamespace
-
+def test_repo_metadata_sums_files(monkeypatch):
     api = _install_meta_api(
         monkeypatch,
         SimpleNamespace(siblings=[_sibling(100), _sibling(200), _sibling(50)]),
     )
-    assert repo_download_size("org/name", "model") == 350
+    assert repo_metadata("org/name", "model") == ("org/name", 350)
     assert api.calls == [("org/name", "model", True)]
 
 
-def test_repo_download_size_ignores_unknown_file_sizes(monkeypatch):
-    from types import SimpleNamespace
-
+def test_repo_metadata_ignores_unknown_file_sizes(monkeypatch):
     _install_meta_api(
         monkeypatch, SimpleNamespace(siblings=[_sibling(100), _sibling(None)])
     )
-    assert repo_download_size("org/name", "model") == 100
+    assert repo_metadata("org/name", "model") == ("org/name", 100)
 
 
-def test_repo_download_size_none_when_no_siblings(monkeypatch):
-    from types import SimpleNamespace
-
+def test_repo_metadata_no_size_when_no_siblings(monkeypatch):
     _install_meta_api(monkeypatch, SimpleNamespace(siblings=None))
-    assert repo_download_size("org/name", "model") is None
+    assert repo_metadata("org/name", "model") == ("org/name", None)
 
 
-def test_repo_download_size_none_on_any_error(monkeypatch):
+def test_repo_metadata_none_on_any_error(monkeypatch):
     _install_meta_api(monkeypatch, RuntimeError("boom"))
-    assert repo_download_size("org/name", "model") is None
+    assert repo_metadata("org/name", "model") == (None, None)
+
+
+def test_repo_metadata_adopts_hub_canonical_id(monkeypatch):
+    _install_meta_api(
+        monkeypatch,
+        SimpleNamespace(id="Qwen/Qwen3.6-27B", siblings=[_sibling(10)]),
+    )
+    assert repo_metadata("qwen/qwen3.6-27b", "model") == (
+        "Qwen/Qwen3.6-27B",
+        10,
+    )
 
 
 def test_download_returns_snapshot_path(monkeypatch, tmp_path):
@@ -237,6 +254,31 @@ def test_download_offline_mode_not_mistaken_for_filesystem_error(
     # filesystem error.
     with pytest.raises(HfcacheError, match="HF_HUB_OFFLINE"):
         download("org/name", "model", tmp_path)
+
+
+def test_download_local_miss_not_reported_as_filesystem_error(
+    monkeypatch, tmp_path
+):
+    # A cache miss with the Hub unreachable (HF_HUB_OFFLINE=1, or the network
+    # dropping mid-lookup) raises LocalEntryNotFoundError — a FileNotFoundError
+    # subclass in hub 1.x, which used to land in the OSError handler and be
+    # reported as "filesystem error while writing to <cache>".
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    def raise_local_miss(**kwargs):
+        raise LocalEntryNotFoundError(
+            "Cannot find an appropriate cached snapshot folder for the "
+            "specified revision on the local disk and outgoing traffic has "
+            "been disabled."
+        )
+
+    monkeypatch.setattr(download_mod, "snapshot_download", raise_local_miss)
+    with pytest.raises(HfcacheError) as excinfo:
+        download("org/name", "model", tmp_path)
+    message = str(excinfo.value)
+    assert "filesystem error" not in message
+    assert "not fully cached locally" in message
+    assert "hfcache ls" in message
 
 
 def test_download_filesystem_error(monkeypatch, tmp_path):

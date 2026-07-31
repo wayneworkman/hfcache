@@ -23,13 +23,32 @@ def find_snapshot(
     """Locate the latest cached snapshot of a repo without touching the network.
 
     Returns (repo_type, snapshot_path), or None if the repo isn't cached.
+    An exact-case folder match wins; failing that, folder names are matched
+    case-insensitively — the Hub resolves repo ids case-insensitively, so a
+    repo cached as models--Qwen--X must be found when asked for as qwen/x
+    (offline, there is no way to ask the Hub for the canonical casing).
     """
     candidates = [repo_type] if repo_type else ["model", "dataset"]
     for candidate in candidates:
         snapshot = _latest_snapshot(cache_dir / repo_folder(candidate, repo_id))
         if snapshot is not None:
             return candidate, snapshot
+    for candidate in candidates:
+        for folder in _folders_matching(cache_dir, repo_folder(candidate, repo_id)):
+            snapshot = _latest_snapshot(folder)
+            if snapshot is not None:
+                return candidate, snapshot
     return None
+
+
+def _folders_matching(cache_dir: Path, folder_name: str) -> "list[Path]":
+    """Cache folders whose name matches folder_name case-insensitively."""
+    wanted = folder_name.lower()
+    try:
+        entries = sorted(d for d in cache_dir.iterdir() if d.is_dir())
+    except OSError:
+        return []
+    return [d for d in entries if d.name.lower() == wanted]
 
 
 def _latest_snapshot(folder: Path) -> "Path | None":
