@@ -916,7 +916,8 @@ def test_result_on_terminal_is_labeled_quoted_and_last(cache_env, monkeypatch):
         cli_mod, "download", lambda repo_id, repo_type, cache_dir: "/c/snap"
     )
     assert main(["org/corpus", "--type", "dataset"]) == 0
-    assert "".join(fake.parts) == "\nDataset snapshot path:\n  '/c/snap'\n\n"
+    quoted = cli_mod.quote_path("/c/snap")
+    assert "".join(fake.parts) == f"\nDataset snapshot path:\n  {quoted}\n\n"
 
 
 def test_path_on_terminal_is_labeled(cache_env, monkeypatch):
@@ -927,7 +928,7 @@ def test_path_on_terminal_is_labeled(cache_env, monkeypatch):
     lines = "".join(fake.parts).splitlines()
     snapshot = cache_env / "models--org--name" / "snapshots" / "abc"
     assert lines[1] == "Model snapshot path:"
-    assert lines[2] == f"  '{snapshot}'"
+    assert lines[2] == f"  {cli_mod.quote_path(str(snapshot))}"
 
 
 @pytest.mark.parametrize("command", ["get", "path", "ls"])
@@ -1177,12 +1178,14 @@ def test_terminal_result_flushes_progress_then_prints_last(cache_env, monkeypatc
     # Nothing is written to stderr after the result starts.
     assert all(name == "out" for name, _ in events[first_out:])
     out = "".join(text for name, text in events if name == "out")
-    assert out == "\nModel snapshot path:\n  '/c/snap'\n\n"
+    quoted = cli_mod.quote_path("/c/snap")
+    assert out == f"\nModel snapshot path:\n  {quoted}\n\n"
 
 
 def test_terminal_result_quotes_path_with_spaces_and_apostrophe(
     cache_env, monkeypatch
 ):
+    monkeypatch.setattr(cli_mod.os, "name", "posix")
     events = []
     monkeypatch.setattr(sys, "stdout", _Recorder("out", events, tty=True))
     monkeypatch.setattr(
@@ -1203,7 +1206,8 @@ def test_terminal_result_with_cache_dir_shows_absolute_path(
     assert main(["path", "org/corpus", "--cache-dir", "rel"]) == 0
     out = "".join(text for name, text in events if name == "out")
     snapshot = tmp_path / "rel" / "datasets--org--corpus" / "snapshots" / "c"
-    assert out == f"\nDataset snapshot path:\n  '{snapshot}'\n\n"
+    quoted = cli_mod.quote_path(str(snapshot))
+    assert out == f"\nDataset snapshot path:\n  {quoted}\n\n"
 
 
 def test_terminal_error_prints_no_result_block(cache_env, monkeypatch, capsys):
@@ -1221,4 +1225,4 @@ def test_print_result_accepts_path_objects(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdout", _Recorder("out", events, tty=True))
     cli_mod.print_result("model", tmp_path / "a b")
     out = "".join(text for name, text in events if name == "out")
-    assert f"'{tmp_path / 'a b'}'" in out
+    assert cli_mod.quote_path(str(tmp_path / "a b")) in out
