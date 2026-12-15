@@ -42,6 +42,14 @@ def test_tilde_is_expanded(monkeypatch):
     assert source == "HF_HUB_CACHE"
 
 
+def test_env_vars_are_expanded(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCRATCH_ROOT", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_CACHE", "$SCRATCH_ROOT/hf_cache")
+    path, source = resolve_cache()
+    assert path == tmp_path / "hf_cache"
+    assert source == "HF_HUB_CACHE"
+
+
 def test_empty_var_treated_as_unset(monkeypatch):
     monkeypatch.setenv("HF_HUB_CACHE", "")
     assert resolve_cache() == (DEFAULT_CACHE, None)
@@ -54,17 +62,22 @@ def test_warning_when_unconfigured():
     assert "HF_HUB_CACHE" in warnings[0]
 
 
-def test_warning_for_deprecated_source():
-    warnings = config_warnings(Path("/old"), "HUGGINGFACE_HUB_CACHE")
+def test_warning_for_deprecated_source(tmp_path):
+    warnings = config_warnings(tmp_path / "old", "HUGGINGFACE_HUB_CACHE")
     assert len(warnings) == 1
     assert "deprecated" in warnings[0]
     assert "HF_HUB_CACHE" in warnings[0]
 
 
-def test_no_warning_for_explicit_config():
-    assert config_warnings(Path("/fast"), "HF_HUB_CACHE") == []
-    assert config_warnings(Path("/hfhome/hub"), "HF_HOME") == []
-    assert config_warnings(Path("/xdg/huggingface/hub"), "XDG_CACHE_HOME") == []
+def test_no_warning_for_explicit_config(tmp_path):
+    assert config_warnings(tmp_path / "fast", "HF_HUB_CACHE") == []
+    assert config_warnings(tmp_path / "hfhome" / "hub", "HF_HOME") == []
+    assert (
+        config_warnings(
+            tmp_path / "xdg" / "huggingface" / "hub", "XDG_CACHE_HOME"
+        )
+        == []
+    )
 
 
 def test_warning_for_relative_cache_path():

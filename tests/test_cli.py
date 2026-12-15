@@ -6,7 +6,7 @@ import hfcache.cli as cli_mod
 from hfcache import __version__
 from hfcache.cache import CacheEntry
 from hfcache.cli import format_bytes, main, normalize_repo_id
-from hfcache.download import HfcacheError
+from hfcache.download import HfcacheError, RepoMetadata
 
 from conftest import make_cached_repo
 
@@ -33,7 +33,7 @@ def no_network(monkeypatch):
     # Metadata lookup is best-effort; (None, None) skips canonicalization and
     # the disk-space check. Tests that need them override this stub.
     monkeypatch.setattr(
-        cli_mod, "repo_metadata", lambda repo_id, repo_type: (None, None)
+        cli_mod, "repo_metadata", lambda repo_id, repo_type: RepoMetadata()
     )
 
 
@@ -149,6 +149,26 @@ def test_normalize_git_clone_url():
     )
 
 
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("git@hf.co:Qwen/Qwen3.6-27B.git", ("Qwen/Qwen3.6-27B", None)),
+        ("git@hf.co:Qwen/Qwen3.6-27B", ("Qwen/Qwen3.6-27B", None)),
+        (
+            "git@huggingface.co:datasets/org/corpus.git",
+            ("org/corpus", "dataset"),
+        ),
+        ("ssh://git@hf.co/Qwen/Qwen3.6-27B.git", ("Qwen/Qwen3.6-27B", None)),
+        (
+            "ssh://git@huggingface.co/datasets/org/corpus",
+            ("org/corpus", "dataset"),
+        ),
+    ],
+)
+def test_normalize_ssh_git_clone_urls(raw, expected):
+    assert normalize_repo_id(raw) == expected
+
+
 def test_normalize_models_prefix_hints_type():
     assert normalize_repo_id("models/org/name") == ("org/name", "model")
 
@@ -174,6 +194,22 @@ def test_help_flag_shows_top_level_help(flag, capsys):
     out = capsys.readouterr().out
     assert "usage: hfcache" in out
     assert "{get,path,ls}" in out
+    assert "stdout / stderr contract" in out
+    assert "HF_HUB_CACHE" in out
+    assert "exit codes:" in out
+    assert "examples:" in out
+
+
+def test_subcommand_help_documents_options_and_output_contract(capsys):
+    for cmd, expected in (
+        ("get", "HF_HUB_OFFLINE=1"),
+        ("path", "restrict lookup to this repo type"),
+        ("ls", "<repo_type>\\t<repo_id>\\t<size_on_disk>\\t<snapshot_path>"),
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            main([cmd, "--help"])
+        assert excinfo.value.code == 0
+        assert expected in capsys.readouterr().out
 
 
 def test_version_flag(capsys):
@@ -328,7 +364,9 @@ def test_get_canonicalizes_when_type_is_explicit(cache_env, monkeypatch, capsys)
     # still happen via the metadata lookup.
     seen = {}
     monkeypatch.setattr(
-        cli_mod, "repo_metadata", lambda repo_id, repo_type: ("Org/Name", None)
+        cli_mod,
+        "repo_metadata",
+        lambda repo_id, repo_type: RepoMetadata("Org/Name", None),
     )
 
     def record_download(repo_id, repo_type, cache_dir):
@@ -385,11 +423,15 @@ def test_space_check_counts_existing_blobs_under_canonical_id(
     monkeypatch.setattr(
         cli_mod,
         "repo_metadata",
-        lambda repo_id, repo_type: ("Org/Name", 100 * 1024**2),
+        lambda repo_id, repo_type: RepoMetadata(
+            "Org/Name", 100 * 1024**2, "sha1", {"w.bin": "etag1"}
+        ),
     )
 
-    def record_blob_bytes(cache_dir, repo_type, repo_id):
-        seen["repo_id"] = repo_id
+    def record_blob_bytes(
+        cache_dir, repo_type, repo_id, *, commit=None, file_blobs=None
+    ):
+        seen.update(repo_id=repo_id, commit=commit, file_blobs=file_blobs)
         return 90 * 1024**2
 
     monkeypatch.setattr(cli_mod, "blob_bytes", record_blob_bytes)
@@ -399,7 +441,11 @@ def test_space_check_counts_existing_blobs_under_canonical_id(
     )
     assert main(["org/name"]) == 0
     out, err = capsys.readouterr()
-    assert seen["repo_id"] == "Org/Name"
+    assert seen == {
+        "repo_id": "Org/Name",
+        "commit": "sha1",
+        "file_blobs": {"w.bin": "etag1"},
+    }
     assert "10.0 MB to download" in err
 
 
@@ -501,10 +547,14 @@ def test_format_bytes():
 
 def _space_stubs(monkeypatch, total, already, free):
     monkeypatch.setattr(
-        cli_mod, "repo_metadata", lambda repo_id, repo_type: (repo_id, total)
+        cli_mod,
+        "repo_metadata",
+        lambda repo_id, repo_type: RepoMetadata(repo_id, total),
     )
     monkeypatch.setattr(
-        cli_mod, "blob_bytes", lambda cache_dir, repo_type, repo_id: already
+        cli_mod,
+        "blob_bytes",
+        lambda cache_dir, repo_type, repo_id, **kwargs: already,
     )
     monkeypatch.setattr(cli_mod, "free_bytes", lambda cache_dir: free)
     monkeypatch.setattr(
@@ -649,6 +699,15 @@ def test_revision_pinning_rejected_with_hint(cache_env, capsys):
     assert "not supported" in err
 
 
+def test_non_hf_ssh_url_reports_invalid_repo_not_revision_pinning(
+    cache_env, capsys
+):
+    assert main(["git@github.com:org/name.git"]) == 1
+    err = capsys.readouterr().err
+    assert "invalid repo id" in err
+    assert "revision pinning" not in err
+
+
 def test_ls_with_extra_argument_exits_2(cache_env, capsys):
     with pytest.raises(SystemExit) as excinfo:
         main(["ls", "extra"])
@@ -749,3 +808,417 @@ def test_warns_on_deprecated_var(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli_mod, "list_cache", lambda cache_dir: ([], []))
     assert main(["ls"]) == 0
     assert "deprecated" in capsys.readouterr().err
+
+
+def test_get_cache_dir_overrides_configured_cache(
+    cache_env, tmp_path, monkeypatch, capsys
+):
+    target = tmp_path / "elsewhere"
+    seen = {}
+
+    def fake_download(repo_id, repo_type, cache_dir):
+        seen["cache_dir"] = cache_dir
+        return "/snap"
+
+    monkeypatch.setattr(cli_mod, "download", fake_download)
+    assert main(["org/name", "--type", "model", "--cache-dir", str(target)]) == 0
+    out, err = capsys.readouterr()
+    assert seen["cache_dir"] == target
+    assert f"in {target}" in err
+    assert out == "/snap\n"
+
+
+def test_cache_dir_before_repo_id_is_implicit_get(tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake_download(repo_id, repo_type, cache_dir):
+        seen["cache_dir"] = cache_dir
+        return "/snap"
+
+    monkeypatch.setattr(cli_mod, "download", fake_download)
+    assert main(["--cache-dir", str(tmp_path), "--type", "model", "org/name"]) == 0
+    assert seen["cache_dir"] == tmp_path
+
+
+def test_cache_dir_suppresses_config_warning(tmp_path, monkeypatch, capsys):
+    # Nothing configured in the environment, but --cache-dir says where.
+    monkeypatch.setattr(cli_mod, "list_cache", lambda cache_dir: ([], []))
+    assert main(["ls", "--cache-dir", str(tmp_path)]) == 0
+    assert "warning" not in capsys.readouterr().err
+
+
+def test_cache_dir_relative_is_made_absolute(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make_cached_repo(tmp_path / "rel", "model", "org/name", ["abc"], ref_main="abc")
+    assert main(["path", "org/name", "--cache-dir", "rel"]) == 0
+    out, err = capsys.readouterr()
+    assert out.strip() == str(tmp_path / "rel" / "models--org--name" / "snapshots" / "abc")
+    assert "is relative" not in err
+
+
+def test_cache_dir_expands_user(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    seen = {}
+
+    def fake_list(cache_dir):
+        seen["cache_dir"] = cache_dir
+        return [], []
+
+    monkeypatch.setattr(cli_mod, "list_cache", fake_list)
+    assert main(["ls", "--cache-dir", "~/models"]) == 0
+    assert seen["cache_dir"] == tmp_path / "models"
+
+
+def test_path_with_cache_dir_ignores_configured_cache(cache_env, tmp_path, capsys):
+    other = tmp_path / "other"
+    make_cached_repo(other, "model", "org/name", ["abc"], ref_main="abc")
+    assert main(["path", "org/name"]) == 1
+    capsys.readouterr()
+    assert main(["path", "org/name", "--cache-dir", str(other)]) == 0
+    assert capsys.readouterr().out.strip().startswith(str(other))
+
+
+def test_quote_path_plain(monkeypatch):
+    monkeypatch.setattr(cli_mod.os, "name", "posix")
+    assert cli_mod.quote_path("/a/b c") == "'/a/b c'"
+
+
+def test_quote_path_escapes_single_quote(monkeypatch):
+    monkeypatch.setattr(cli_mod.os, "name", "posix")
+    assert cli_mod.quote_path("/it's") == "'/it'\\''s'"
+
+
+def test_quote_path_windows_uses_double_quotes(monkeypatch):
+    monkeypatch.setattr(cli_mod.os, "name", "nt")
+    assert cli_mod.quote_path(r"C:\my models\it's") == r'"C:\my models\it' + "'" + r's"'
+    assert cli_mod.quote_path('C:\\weird"dir') == '"C:\\weird""dir"'
+
+
+class _FakeTty:
+    def __init__(self):
+        self.parts = []
+
+    def write(self, text):
+        self.parts.append(text)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return True
+
+
+def test_result_on_terminal_is_labeled_quoted_and_last(cache_env, monkeypatch):
+    fake = _FakeTty()
+    monkeypatch.setattr(sys, "stdout", fake)
+    monkeypatch.setattr(
+        cli_mod, "download", lambda repo_id, repo_type, cache_dir: "/c/snap"
+    )
+    assert main(["org/corpus", "--type", "dataset"]) == 0
+    assert "".join(fake.parts) == "\nDataset snapshot path:\n  '/c/snap'\n\n"
+
+
+def test_path_on_terminal_is_labeled(cache_env, monkeypatch):
+    make_cached_repo(cache_env, "model", "org/name", ["abc"], ref_main="abc")
+    fake = _FakeTty()
+    monkeypatch.setattr(sys, "stdout", fake)
+    assert main(["path", "org/name"]) == 0
+    lines = "".join(fake.parts).splitlines()
+    snapshot = cache_env / "models--org--name" / "snapshots" / "abc"
+    assert lines[1] == "Model snapshot path:"
+    assert lines[2] == f"  '{snapshot}'"
+
+
+@pytest.mark.parametrize("command", ["get", "path", "ls"])
+def test_cache_dir_listed_in_subcommand_help(command, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main([command, "--help"])
+    assert exc.value.code == 0
+    assert "--cache-dir DIR" in capsys.readouterr().out
+
+
+def test_cache_dir_without_value_exits_2(cache_env, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["get", "org/name", "--cache-dir"])
+    assert exc.value.code == 2
+    assert "--cache-dir" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("empty", ["", "   "])
+def test_empty_cache_dir_is_rejected(cache_env, empty, capsys):
+    assert main(["ls", "--cache-dir", empty]) == 1
+    err = capsys.readouterr().err
+    assert "--cache-dir cannot be empty" in err
+
+
+def test_space_check_measures_cache_dir(cache_env, tmp_path, monkeypatch, capsys):
+    target = tmp_path / "big-disk"
+    _space_stubs(monkeypatch, total=50 * 1024**3, already=0, free=0)
+    measured = {}
+
+    def record_free(cache_dir):
+        measured["free"] = cache_dir
+        return 10 * 1024**3
+
+    def record_blobs(cache_dir, repo_type, repo_id, **kwargs):
+        measured["blobs"] = cache_dir
+        return 0
+
+    monkeypatch.setattr(cli_mod, "free_bytes", record_free)
+    monkeypatch.setattr(cli_mod, "blob_bytes", record_blobs)
+    assert main(["org/big-model", "--cache-dir", str(target)]) == 1
+    out, err = capsys.readouterr()
+    assert measured == {"free": target, "blobs": target}
+    assert f"not enough free disk space at {target}" in err
+    assert out == ""
+
+
+def test_ls_with_cache_dir_lists_that_cache(cache_env, tmp_path, monkeypatch, capsys):
+    target = tmp_path / "other"
+    entries = [CacheEntry("dataset", "org/corpus", "3.0M", str(target / "snap"))]
+
+    def fake_list(cache_dir):
+        assert cache_dir == target
+        return entries, []
+
+    monkeypatch.setattr(cli_mod, "list_cache", fake_list)
+    assert main(["ls", "--cache-dir", str(target)]) == 0
+    assert capsys.readouterr().out == f"dataset\torg/corpus\t3.0M\t{target / 'snap'}\n"
+
+
+def test_ls_empty_cache_dir_names_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli_mod, "list_cache", lambda cache_dir: ([], []))
+    assert main(["ls", "--cache-dir", str(tmp_path)]) == 0
+    assert f"cache at {tmp_path} is empty" in capsys.readouterr().err
+
+
+def test_path_missing_from_cache_dir_names_it_and_suggests_flag(
+    cache_env, tmp_path, capsys
+):
+    target = tmp_path / "other"
+    assert main(["path", "org/name", "--cache-dir", str(target)]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert f"not in the cache at {target}" in err
+    assert f"hfcache org/name --cache-dir {target}" in err
+
+
+def test_path_missing_with_spaced_cache_dir_quotes_suggested_flag(
+    cache_env, tmp_path, capsys
+):
+    target = tmp_path / "my cache"
+    assert main(["path", "org/name", "--cache-dir", str(target)]) == 1
+    err = capsys.readouterr().err
+    assert f"--cache-dir {cli_mod.quote_path(str(target))}" in err
+
+
+def test_path_empty_snapshot_with_cache_dir_suggests_flag(tmp_path, capsys):
+    make_cached_repo(tmp_path, "model", "org/name", ["abc"], ref_main="abc")
+    assert main(["path", "org/name", "--cache-dir", str(tmp_path)]) == 0
+    err = capsys.readouterr().err
+    assert f"re-run `hfcache org/name --cache-dir {tmp_path}`" in err
+
+
+def test_get_error_with_cache_dir_includes_flag_in_hint(
+    tmp_path, monkeypatch, capsys
+):
+    def raise_offline(repo_id):
+        raise HfcacheError(
+            f"try `hfcache path {repo_id}`",
+            with_flag=lambda flag: f"try `hfcache path {repo_id}{flag}`",
+        )
+
+    monkeypatch.setattr(cli_mod, "detect_repo_type", raise_offline)
+    assert main(["org/name", "--cache-dir", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert f"try `hfcache path org/name --cache-dir {tmp_path}`" in err
+
+
+def test_cache_dir_before_ls_subcommand_lists_not_downloads(
+    tmp_path, monkeypatch, capsys
+):
+    seen = {}
+
+    def fake_list(cache_dir):
+        seen["cache_dir"] = cache_dir
+        return [], []
+
+    monkeypatch.setattr(cli_mod, "list_cache", fake_list)
+    assert main(["--cache-dir", str(tmp_path), "ls"]) == 0
+    assert seen["cache_dir"] == tmp_path
+    assert main([f"--cache-dir={tmp_path}", "ls"]) == 0
+
+
+def test_cache_dir_and_type_before_path_subcommand(tmp_path, capsys):
+    make_cached_repo(tmp_path, "dataset", "org/corpus", ["c"], ref_main="c")
+    assert (
+        main(["--cache-dir", str(tmp_path), "--type", "dataset", "path", "org/corpus"])
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == str(
+        tmp_path / "datasets--org--corpus" / "snapshots" / "c"
+    )
+
+
+def test_cache_dir_before_explicit_get_ls_repo(tmp_path, monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(
+        cli_mod, "detect_repo_type", lambda repo_id: ("model", repo_id)
+    )
+
+    def fake_download(repo_id, repo_type, cache_dir):
+        seen.update(repo_id=repo_id, cache_dir=cache_dir)
+        return "/snap"
+
+    monkeypatch.setattr(cli_mod, "download", fake_download)
+    assert main(["--cache-dir", str(tmp_path), "get", "ls"]) == 0
+    assert seen == {"repo_id": "ls", "cache_dir": tmp_path}
+
+
+def test_double_dash_treats_subcommand_name_as_repo_id(
+    cache_env, monkeypatch, capsys
+):
+    seen = {}
+    monkeypatch.setattr(
+        cli_mod, "detect_repo_type", lambda repo_id: ("model", repo_id)
+    )
+
+    def fake_download(repo_id, repo_type, cache_dir):
+        seen["repo_id"] = repo_id
+        return "/snap"
+
+    monkeypatch.setattr(cli_mod, "download", fake_download)
+    assert main(["--", "ls"]) == 0
+    assert seen["repo_id"] == "ls"
+
+
+def test_invalid_flag_before_ls_exits_2_without_downloading(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--force", "ls"])
+    assert exc.value.code == 2
+
+
+def test_cache_dir_collapses_parent_segments_and_expands_env(
+    tmp_path, monkeypatch, capsys
+):
+    sub = tmp_path / "a" / "b"
+    sub.mkdir(parents=True)
+    target = tmp_path / "a" / "hf"
+    make_cached_repo(target, "model", "org/name", ["abc"], ref_main="abc")
+    monkeypatch.chdir(sub)
+    assert main(["path", "org/name", "--cache-dir", "../hf"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert ".." not in out
+    assert out == str(target / "models--org--name" / "snapshots" / "abc")
+
+    monkeypatch.setenv("HFCACHE_TEST_DIR", str(tmp_path))
+    assert main(["path", "org/name", "--cache-dir", "$HFCACHE_TEST_DIR/a/hf"]) == 0
+    assert capsys.readouterr().out.strip() == str(
+        target / "models--org--name" / "snapshots" / "abc"
+    )
+
+
+def test_cache_dir_with_type_on_path_command(cache_env, tmp_path, capsys):
+    other = tmp_path / "other"
+    make_cached_repo(other, "dataset", "org/corpus", ["c"], ref_main="c")
+    assert main(["path", "org/corpus", "--cache-dir", str(other), "--type", "model"]) == 1
+    capsys.readouterr()
+    assert main(["path", "org/corpus", "--type", "dataset", "--cache-dir", str(other)]) == 0
+    assert capsys.readouterr().out.strip() == str(
+        other / "datasets--org--corpus" / "snapshots" / "c"
+    )
+
+
+def test_get_piped_output_is_exactly_the_bare_path(
+    cache_env, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        cli_mod, "download", lambda repo_id, repo_type, cache_dir: "/c/it's here"
+    )
+    assert main(["org/name", "--type", "model", "--cache-dir", str(tmp_path)]) == 0
+    out, err = capsys.readouterr()
+    assert out == "/c/it's here\n"  # no label, no quotes, nothing else
+    assert "snapshot path" not in err
+
+
+class _Recorder:
+    """A stream that logs writes and flushes into a shared event list."""
+
+    def __init__(self, name, events, tty):
+        self.name = name
+        self.events = events
+        self.tty = tty
+
+    def write(self, text):
+        self.events.append((self.name, text))
+
+    def flush(self):
+        self.events.append((self.name, "<flush>"))
+
+    def isatty(self):
+        return self.tty
+
+
+def test_terminal_result_flushes_progress_then_prints_last(cache_env, monkeypatch):
+    events = []
+    monkeypatch.setattr(sys, "stdout", _Recorder("out", events, tty=True))
+    monkeypatch.setattr(sys, "stderr", _Recorder("err", events, tty=True))
+
+    def fake_download(repo_id, repo_type, cache_dir):
+        sys.stderr.write("Fetching 3 files: 100%|####| 3/3\r")
+        return "/c/snap"
+
+    monkeypatch.setattr(cli_mod, "download", fake_download)
+    assert main(["org/name", "--type", "model"]) == 0
+    flush_at = events.index(("err", "<flush>"))
+    first_out = next(i for i, (name, _) in enumerate(events) if name == "out")
+    assert flush_at < first_out
+    # Nothing is written to stderr after the result starts.
+    assert all(name == "out" for name, _ in events[first_out:])
+    out = "".join(text for name, text in events if name == "out")
+    assert out == "\nModel snapshot path:\n  '/c/snap'\n\n"
+
+
+def test_terminal_result_quotes_path_with_spaces_and_apostrophe(
+    cache_env, monkeypatch
+):
+    events = []
+    monkeypatch.setattr(sys, "stdout", _Recorder("out", events, tty=True))
+    monkeypatch.setattr(
+        cli_mod, "download", lambda repo_id, repo_type, cache_dir: "/my models/it's"
+    )
+    assert main(["org/name", "--type", "model"]) == 0
+    out = "".join(text for name, text in events if name == "out")
+    assert out.splitlines()[2] == "  '/my models/it'\\''s'"
+
+
+def test_terminal_result_with_cache_dir_shows_absolute_path(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    make_cached_repo(tmp_path / "rel", "dataset", "org/corpus", ["c"], ref_main="c")
+    events = []
+    monkeypatch.setattr(sys, "stdout", _Recorder("out", events, tty=True))
+    assert main(["path", "org/corpus", "--cache-dir", "rel"]) == 0
+    out = "".join(text for name, text in events if name == "out")
+    snapshot = tmp_path / "rel" / "datasets--org--corpus" / "snapshots" / "c"
+    assert out == f"\nDataset snapshot path:\n  '{snapshot}'\n\n"
+
+
+def test_terminal_error_prints_no_result_block(cache_env, monkeypatch, capsys):
+    events = []
+    monkeypatch.setattr(sys, "stdout", _Recorder("out", events, tty=True))
+    assert main(["path", "org/missing"]) == 1
+    assert [e for e in events if e[0] == "out" and e[1] != "<flush>"] == []
+    assert "not in the cache" in capsys.readouterr().err
+
+
+def test_print_result_accepts_path_objects(tmp_path, monkeypatch, capsys):
+    cli_mod.print_result("model", tmp_path)
+    assert capsys.readouterr().out == f"{tmp_path}\n"
+    events = []
+    monkeypatch.setattr(sys, "stdout", _Recorder("out", events, tty=True))
+    cli_mod.print_result("model", tmp_path / "a b")
+    out = "".join(text for name, text in events if name == "out")
+    assert f"'{tmp_path / 'a b'}'" in out

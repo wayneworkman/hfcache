@@ -33,6 +33,17 @@ def test_find_snapshot_follows_refs_main(tmp_path):
     )
 
 
+def test_find_snapshot_strips_whitespace_in_ref(tmp_path):
+    folder = make_cached_repo(tmp_path, "model", "org/name", ["aaa"])
+    refs = folder / "refs"
+    refs.mkdir()
+    (refs / "main").write_text("aaa\n")
+    assert find_snapshot(tmp_path, "org/name") == (
+        "model",
+        folder / "snapshots" / "aaa",
+    )
+
+
 def test_find_snapshot_stale_ref_falls_back_to_newest(tmp_path):
     folder = make_cached_repo(
         tmp_path, "model", "org/name", ["old", "new"], ref_main="gone"
@@ -269,12 +280,143 @@ def test_list_cache_missing_cache_dir(tmp_path, monkeypatch):
     assert list_cache(tmp_path) == ([], [])
 
 
+def test_list_cache_scans_make_cached_repo_without_corruption_warnings(tmp_path):
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    folder = make_cached_repo(
+        tmp_path, "model", "org/name", [commit], ref_main=commit
+    )
+    (folder / "snapshots" / commit / "config.json").write_text("{}")
+    entries, warnings = list_cache(tmp_path)
+    assert warnings == []
+    assert len(entries) == 1
+    assert entries[0].repo_id == "org/name"
+    assert entries[0].snapshot_path == folder / "snapshots" / commit
+
+
 def test_blob_bytes_sums_blob_files(tmp_path):
     blobs = tmp_path / "models--org--name" / "blobs"
     blobs.mkdir(parents=True)
     (blobs / "aaa").write_bytes(b"x" * 100)
     (blobs / "bbb.incomplete").write_bytes(b"x" * 50)
     assert blob_bytes(tmp_path, "model", "org/name") == 150
+
+
+def test_blob_bytes_ignores_stale_blobs_from_other_revisions(tmp_path):
+    blobs = tmp_path / "models--org--name" / "blobs"
+    blobs.mkdir(parents=True)
+    (blobs / "old_sha").write_bytes(b"x" * 5000)
+    (blobs / "old_partial.incomplete").write_bytes(b"x" * 1000)
+    (blobs / "cur_sha").write_bytes(b"x" * 100)
+    (blobs / "next_sha.incomplete").write_bytes(b"x" * 40)
+    assert (
+        blob_bytes(
+            tmp_path,
+            "model",
+            "org/name",
+            commit="c2",
+            file_blobs={"a.bin": "cur_sha", "b.bin": "next_sha"},
+        )
+        == 140
+    )
+
+
+def test_blob_bytes_counts_moved_snapshot_files_without_double_counting(
+    tmp_path,
+):
+    # On Windows without symlinks (or ExFAT), huggingface_hub moves finished
+    # blobs into snapshots/<commit>/; if new_blob=False it may copy instead.
+    folder = make_cached_repo(
+        tmp_path, "model", "org/name", ["c1"], ref_main="c1"
+    )
+    blobs = folder / "blobs"
+    blobs.mkdir()
+    (blobs / "dup_hash").write_bytes(b"x" * 100)
+    (blobs / "part_hash.incomplete").write_bytes(b"x" * 30)
+
+    snap = folder / "snapshots" / "c1"
+    (snap / "sub").mkdir()
+    (snap / "moved.bin").write_bytes(b"x" * 200)
+    (snap / "sub" / "nested.bin").write_bytes(b"x" * 50)
+    (snap / "duplicated.bin").write_bytes(b"x" * 100)  # already in blobs/
+    (snap / "stray.tmp").write_bytes(b"x" * 999)  # not in file_blobs
+
+    assert (
+        blob_bytes(
+            tmp_path,
+            "model",
+            "org/name",
+            commit="c1",
+            file_blobs={
+                "moved.bin": "moved_hash",
+                "sub/nested.bin": "nested_hash",
+                "duplicated.bin": "dup_hash",
+                "part.bin": "part_hash",
+            },
+        )
+        == 100 + 30 + 200 + 50
+    )
+
+
+def test_blob_bytes_skips_symlinks_in_snapshot(tmp_path):
+    folder = make_cached_repo(
+        tmp_path, "model", "org/name", ["c1"], ref_main="c1"
+    )
+    blobs = folder / "blobs"
+    blobs.mkdir()
+    blob = blobs / "aaa"
+    blob.write_bytes(b"x" * 100)
+    link = folder / "snapshots" / "c1" / "weights.bin"
+    try:
+        link.symlink_to(blob)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    assert (
+        blob_bytes(
+            tmp_path,
+            "model",
+            "org/name",
+            commit="c1",
+            file_blobs={"weights.bin": "aaa"},
+        )
+        == 100
+    )
+
+
+def test_blob_bytes_ignores_old_snapshot_when_target_commit_differs(tmp_path):
+    folder = make_cached_repo(
+        tmp_path, "model", "org/name", ["old_c"], ref_main="old_c"
+    )
+    (folder / "snapshots" / "old_c" / "moved.bin").write_bytes(b"x" * 500)
+    assert (
+        blob_bytes(
+            tmp_path,
+            "model",
+            "org/name",
+            commit="new_c",
+            file_blobs={"moved.bin": "new_hash"},
+        )
+        == 0
+    )
+
+
+def test_blob_bytes_counts_snapshot_regular_files_without_metadata(tmp_path):
+    folder = make_cached_repo(
+        tmp_path, "model", "org/name", ["c1"], ref_main="c1"
+    )
+    (folder / "snapshots" / "c1" / "moved.bin").write_bytes(b"x" * 120)
+    assert blob_bytes(tmp_path, "model", "org/name") == 120
+
+
+def test_blob_bytes_skips_snapshot_files_that_vanish_mid_scan(
+    tmp_path, monkeypatch
+):
+    folder = make_cached_repo(
+        tmp_path, "model", "org/name", ["c1"], ref_main="c1"
+    )
+    target = folder / "snapshots" / "c1" / "moved.bin"
+    target.write_bytes(b"x" * 120)
+    monkeypatch.setattr(cache_mod, "_safe_size", lambda p: None)
+    assert blob_bytes(tmp_path, "model", "org/name") == 0
 
 
 def test_blob_bytes_zero_when_repo_not_cached(tmp_path):

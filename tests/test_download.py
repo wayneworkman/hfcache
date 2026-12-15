@@ -1,6 +1,6 @@
+import importlib
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from huggingface_hub.errors import (
     GatedRepoError,
@@ -10,16 +10,24 @@ from huggingface_hub.errors import (
 
 import hfcache.download as download_mod
 from hfcache.download import (
+    TRANSPORT_ERRORS,
     HfcacheError,
+    RepoMetadata,
+    _transport_errors,
     detect_repo_type,
     download,
     repo_metadata,
 )
 
+# Resolve whichever httpx major version (httpx in hub 1.x, httpx2 in hub 2.x)
+# the installed huggingface_hub subclasses in HfHubHTTPError.
+_HTTP_MOD_NAME = HfHubHTTPError.__mro__[1].__module__.split(".")[0]
+http_mod = importlib.import_module(_HTTP_MOD_NAME)
+
 
 def _http_error(cls, message):
-    request = httpx.Request("GET", "https://huggingface.co/api")
-    return cls(message, response=httpx.Response(404, request=request))
+    request = http_mod.Request("GET", "https://huggingface.co/api")
+    return cls(message, response=http_mod.Response(404, request=request))
 
 
 class FakeApi:
@@ -32,7 +40,7 @@ class FakeApi:
     def repo_info(self, repo_id, repo_type=None):
         self.calls.append((repo_id, repo_type))
         outcome = self.outcomes[repo_type]
-        if isinstance(outcome, Exception):
+        if isinstance(outcome, BaseException):
             raise outcome
         return outcome
 
@@ -41,6 +49,25 @@ def _install_api(monkeypatch, outcomes):
     api = FakeApi(outcomes)
     monkeypatch.setattr(download_mod, "HfApi", lambda: api)
     return api
+
+
+def test_transport_errors_skips_missing_modules():
+    errors = _transport_errors(("_no_such_httpx_module_", _HTTP_MOD_NAME))
+    assert errors == (http_mod.TransportError,)
+    assert http_mod.TransportError in TRANSPORT_ERRORS
+
+
+def test_hfcache_error_format_with_and_without_cache_flag():
+    plain = HfcacheError("plain failure")
+    assert plain.format() == "plain failure"
+    assert plain.format(" --cache-dir /x") == "plain failure"
+
+    flagged = HfcacheError(
+        "run `hfcache ls`",
+        with_flag=lambda flag: f"run `hfcache ls{flag}`",
+    )
+    assert flagged.format() == "run `hfcache ls`"
+    assert flagged.format(" --cache-dir /x") == "run `hfcache ls --cache-dir /x`"
 
 
 def test_detect_model(monkeypatch):
@@ -114,8 +141,11 @@ class MetaApi:
         return self.result
 
 
-def _sibling(size):
-    return SimpleNamespace(size=size)
+def _sibling(size, rfilename=None, blob_id=None, lfs_sha256=None):
+    lfs = SimpleNamespace(sha256=lfs_sha256) if lfs_sha256 else None
+    return SimpleNamespace(
+        size=size, rfilename=rfilename, blob_id=blob_id, lfs=lfs
+    )
 
 
 def _install_meta_api(monkeypatch, result):
@@ -129,25 +159,53 @@ def test_repo_metadata_sums_files(monkeypatch):
         monkeypatch,
         SimpleNamespace(siblings=[_sibling(100), _sibling(200), _sibling(50)]),
     )
-    assert repo_metadata("org/name", "model") == ("org/name", 350)
+    assert repo_metadata("org/name", "model") == RepoMetadata("org/name", 350)
     assert api.calls == [("org/name", "model", True)]
+
+
+def test_repo_metadata_collects_commit_and_lfs_or_git_blob_ids(monkeypatch):
+    _install_meta_api(
+        monkeypatch,
+        SimpleNamespace(
+            sha="deadbeef",
+            siblings=[
+                _sibling(10, rfilename="config.json", blob_id="git-oid-1"),
+                _sibling(
+                    1000,
+                    rfilename="model.safetensors",
+                    blob_id="pointer-oid",
+                    lfs_sha256="lfs-sha-256",
+                ),
+                _sibling(5, rfilename="no_hash.txt"),
+            ],
+        ),
+    )
+    assert repo_metadata("org/name", "model") == RepoMetadata(
+        repo_id="org/name",
+        total_bytes=1015,
+        commit="deadbeef",
+        file_blobs={
+            "config.json": "git-oid-1",
+            "model.safetensors": "lfs-sha-256",
+        },
+    )
 
 
 def test_repo_metadata_ignores_unknown_file_sizes(monkeypatch):
     _install_meta_api(
         monkeypatch, SimpleNamespace(siblings=[_sibling(100), _sibling(None)])
     )
-    assert repo_metadata("org/name", "model") == ("org/name", 100)
+    assert repo_metadata("org/name", "model") == RepoMetadata("org/name", 100)
 
 
 def test_repo_metadata_no_size_when_no_siblings(monkeypatch):
     _install_meta_api(monkeypatch, SimpleNamespace(siblings=None))
-    assert repo_metadata("org/name", "model") == ("org/name", None)
+    assert repo_metadata("org/name", "model") == RepoMetadata("org/name", None)
 
 
 def test_repo_metadata_none_on_any_error(monkeypatch):
     _install_meta_api(monkeypatch, RuntimeError("boom"))
-    assert repo_metadata("org/name", "model") == (None, None)
+    assert repo_metadata("org/name", "model") == RepoMetadata()
 
 
 def test_repo_metadata_adopts_hub_canonical_id(monkeypatch):
@@ -155,9 +213,8 @@ def test_repo_metadata_adopts_hub_canonical_id(monkeypatch):
         monkeypatch,
         SimpleNamespace(id="Qwen/Qwen3.6-27B", siblings=[_sibling(10)]),
     )
-    assert repo_metadata("qwen/qwen3.6-27b", "model") == (
-        "Qwen/Qwen3.6-27B",
-        10,
+    assert repo_metadata("qwen/qwen3.6-27b", "model") == RepoMetadata(
+        "Qwen/Qwen3.6-27B", 10
     )
 
 
@@ -180,6 +237,27 @@ def test_download_returns_snapshot_path(monkeypatch, tmp_path):
     }
 
 
+def test_download_closes_leaked_tqdm_bars_before_returning(
+    monkeypatch, tmp_path
+):
+    closed = []
+
+    class FakeBar:
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(
+        download_mod, "_std_tqdm", SimpleNamespace(_instances=[FakeBar()])
+    )
+    monkeypatch.setattr(
+        download_mod,
+        "snapshot_download",
+        lambda repo_id, repo_type, cache_dir: "/cache/snap",
+    )
+    assert download("org/name", "model", tmp_path) == "/cache/snap"
+    assert closed == [True]
+
+
 def test_download_gated(monkeypatch, tmp_path):
     def raise_gated(**kwargs):
         raise _http_error(GatedRepoError, "gated")
@@ -200,10 +278,14 @@ def test_download_not_found(monkeypatch, tmp_path):
 
 def test_detect_network_down_suggests_offline_path(monkeypatch):
     _install_api(
-        monkeypatch, {"model": httpx.ConnectError("Connection refused")}
+        monkeypatch, {"model": http_mod.ConnectError("Connection refused")}
     )
-    with pytest.raises(HfcacheError, match="works offline"):
+    with pytest.raises(HfcacheError, match="works offline") as excinfo:
         detect_repo_type("org/name")
+    assert (
+        "`hfcache path org/name --cache-dir /d`"
+        in excinfo.value.format(" --cache-dir /d")
+    )
 
 
 def test_detect_server_error(monkeypatch):
@@ -217,7 +299,7 @@ def test_detect_server_error(monkeypatch):
 
 def test_download_network_down_suggests_offline_path(monkeypatch, tmp_path):
     def raise_timeout(**kwargs):
-        raise httpx.ConnectTimeout("timed out")
+        raise http_mod.ConnectTimeout("timed out")
 
     monkeypatch.setattr(download_mod, "snapshot_download", raise_timeout)
     with pytest.raises(HfcacheError, match="works offline"):
@@ -237,8 +319,11 @@ def test_detect_offline_mode_enabled(monkeypatch):
     from huggingface_hub.errors import OfflineModeIsEnabled
 
     _install_api(monkeypatch, {"model": OfflineModeIsEnabled("offline")})
-    with pytest.raises(HfcacheError, match="HF_HUB_OFFLINE"):
+    with pytest.raises(HfcacheError, match="HF_HUB_OFFLINE") as excinfo:
         detect_repo_type("org/name")
+    formatted = excinfo.value.format(" --cache-dir /d")
+    assert "`hfcache path org/name --cache-dir /d`" in formatted
+    assert "`hfcache org/name --type model|dataset --cache-dir /d`" in formatted
 
 
 def test_download_offline_mode_not_mistaken_for_filesystem_error(
@@ -261,7 +346,7 @@ def test_download_local_miss_not_reported_as_filesystem_error(
 ):
     # A cache miss with the Hub unreachable (HF_HUB_OFFLINE=1, or the network
     # dropping mid-lookup) raises LocalEntryNotFoundError — a FileNotFoundError
-    # subclass in hub 1.x, which used to land in the OSError handler and be
+    # subclass in hub 1.x+, which used to land in the OSError handler and be
     # reported as "filesystem error while writing to <cache>".
     from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -279,6 +364,9 @@ def test_download_local_miss_not_reported_as_filesystem_error(
     assert "filesystem error" not in message
     assert "not fully cached locally" in message
     assert "hfcache ls" in message
+    assert "`hfcache ls --cache-dir /d`" in excinfo.value.format(
+        " --cache-dir /d"
+    )
 
 
 def test_download_filesystem_error(monkeypatch, tmp_path):

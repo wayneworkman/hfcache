@@ -9,10 +9,10 @@ description = "Cache a HuggingFace model or dataset and print the exact snapshot
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
-# huggingface_hub switched from requests to httpx in 1.0; the error handling
-# in download.py catches httpx exceptions, so older hub versions would fail
-# with raw tracebacks. httpx is imported directly, so declare it too.
-dependencies = ["huggingface_hub>=1.0", "httpx"]
+# huggingface_hub switched from requests to httpx in 1.0 (and httpx2 in 2.0);
+# download.py resolves TransportError dynamically from whichever client hub
+# installed, so older requests-based hub versions (<1.0) are not supported.
+dependencies = ["huggingface_hub>=1.0"]
 
 [project.urls]
 Homepage = "https://github.com/wayneworkman/hfcache"

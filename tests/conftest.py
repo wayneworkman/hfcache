@@ -43,5 +43,5 @@ def make_cached_repo(
     if ref_main is not None:
         refs = folder / "refs"
         refs.mkdir()
-        (refs / "main").write_text(ref_main + "\n")
+        (refs / "main").write_text(ref_main)
     return folder

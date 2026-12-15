@@ -76,18 +76,64 @@ def _latest_snapshot(folder: Path) -> "Path | None":
     return max(revisions, key=lambda d: d.stat().st_mtime)
 
 
-def blob_bytes(cache_dir: Path, repo_type: str, repo_id: str) -> int:
-    """Bytes already downloaded for a repo (its blobs, including partials)."""
-    blobs = cache_dir / repo_folder(repo_type, repo_id) / "blobs"
+def _safe_size(path: Path) -> "int | None":
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def blob_bytes(
+    cache_dir: Path,
+    repo_type: str,
+    repo_id: str,
+    *,
+    commit: "str | None" = None,
+    file_blobs: "dict[str, str] | None" = None,
+) -> int:
+    """Bytes already on disk for the target revision (blobs, partials, copies).
+
+    When file_blobs ({rfilename: etag}) is known, only blobs belonging to that
+    revision are counted so stale blobs from older commits don't mask a disk
+    shortfall. Non-symlink files in the target snapshot are also counted: on
+    Windows (without Developer Mode) and non-symlink filesystems,
+    huggingface_hub moves downloaded files out of blobs/ into snapshots/<sha>/.
+    """
+    folder = cache_dir / repo_folder(repo_type, repo_id)
+    wanted = set(file_blobs.values()) if file_blobs is not None else None
+    complete_blobs: set[str] = set()
     total = 0
     try:
-        for blob in blobs.iterdir():
-            try:
-                total += blob.stat().st_size
-            except OSError:
-                continue  # blob vanished mid-scan
+        blob_entries = list((folder / "blobs").iterdir())
     except OSError:
-        return 0
+        blob_entries = []
+    for blob in blob_entries:
+        incomplete = blob.name.endswith(".incomplete")
+        bid = blob.name[: -len(".incomplete")] if incomplete else blob.name
+        if wanted is not None and bid not in wanted:
+            continue
+        size = _safe_size(blob)
+        if size is None:
+            continue  # blob vanished mid-scan
+        total += size
+        if not incomplete:
+            complete_blobs.add(bid)
+
+    snapshot = (
+        (folder / "snapshots" / commit) if commit else _latest_snapshot(folder)
+    )
+    if snapshot is not None and snapshot.is_dir():
+        for entry in snapshot.rglob("*"):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if file_blobs is not None:
+                rel = entry.relative_to(snapshot).as_posix()
+                etag = file_blobs.get(rel)
+                if etag is None or etag in complete_blobs:
+                    continue
+            size = _safe_size(entry)
+            if size is not None:
+                total += size
     return total
 
 

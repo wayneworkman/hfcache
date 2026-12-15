@@ -17,23 +17,27 @@ DEFAULT_CACHE = Path.home() / ".cache" / "huggingface" / "hub"
 DEPRECATED_SOURCES = {"HUGGINGFACE_HUB_CACHE": "HF_HUB_CACHE"}
 
 
+def _expand(raw: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(raw)))
+
+
 def resolve_cache() -> "tuple[Path, str | None]":
     """Return (cache_path, source), where source names the env var that won.
 
     source is None when nothing is configured and the built-in default applies.
     """
     if os.environ.get("HF_HUB_CACHE"):
-        return Path(os.environ["HF_HUB_CACHE"]).expanduser(), "HF_HUB_CACHE"
+        return _expand(os.environ["HF_HUB_CACHE"]), "HF_HUB_CACHE"
     if os.environ.get("HUGGINGFACE_HUB_CACHE"):
         return (
-            Path(os.environ["HUGGINGFACE_HUB_CACHE"]).expanduser(),
+            _expand(os.environ["HUGGINGFACE_HUB_CACHE"]),
             "HUGGINGFACE_HUB_CACHE",
         )
     if os.environ.get("HF_HOME"):
-        return Path(os.environ["HF_HOME"]).expanduser() / "hub", "HF_HOME"
+        return _expand(os.environ["HF_HOME"]) / "hub", "HF_HOME"
     if os.environ.get("XDG_CACHE_HOME"):
         return (
-            Path(os.environ["XDG_CACHE_HOME"]).expanduser() / "huggingface" / "hub",
+            _expand(os.environ["XDG_CACHE_HOME"]) / "huggingface" / "hub",
             "XDG_CACHE_HOME",
         )
     return DEFAULT_CACHE, None

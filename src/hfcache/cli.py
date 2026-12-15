@@ -26,6 +26,9 @@ COMMANDS = {"get", "path", "ls"}
 # into an implicit `get`.
 TOP_LEVEL_FLAGS = {"-h", "--help", "--version"}
 
+# Flags that consume the following argv token when not written as --flag=value.
+VALUE_FLAGS = {"--type", "--cache-dir"}
+
 # Matched case-insensitively against the start of the input; must be
 # lowercase here. Repo ids themselves stay case-sensitive.
 URL_PREFIXES = (
@@ -35,6 +38,10 @@ URL_PREFIXES = (
     "http://huggingface.co/",
     "https://hf.co/",
     "http://hf.co/",
+    "ssh://git@huggingface.co/",
+    "ssh://git@hf.co/",
+    "git@huggingface.co:",
+    "git@hf.co:",
     "www.huggingface.co/",
     "huggingface.co/",
     "hf.co/",
@@ -46,6 +53,7 @@ URL_PREFIXES = (
 URL_PATH_MARKERS = {
     "tree",
     "blob",
+    "raw",
     "resolve",
     "commit",
     "commits",
@@ -93,12 +101,70 @@ def normalize_repo_id(raw: str) -> "tuple[str, str | None]":
 
 
 def build_parser() -> argparse.ArgumentParser:
+    fmt = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="hfcache",
+        formatter_class=fmt,
         description=(
-            "Cache a HuggingFace model or dataset and print the exact snapshot "
-            "path. The path is always the last line on stdout; everything else "
-            "goes to stderr."
+            "Cache a HuggingFace model or dataset and print its local snapshot "
+            "directory path.\n"
+            "\n"
+            "Shorthand: `hfcache <repo>` runs `hfcache get <repo>`.\n"
+            "Flags (`--cache-dir DIR`, `--type {model,dataset}`) may appear "
+            "before or after\n"
+            "the subcommand or repo argument."
+        ),
+        epilog=(
+            "accepted <repo> formats:\n"
+            "  - Repo IDs: `Qwen/Qwen3.6-27B`, `gpt2` (case-insensitive; "
+            "canonicalized via Hub)\n"
+            "  - Browser/file URLs: `https://huggingface.co/[datasets/]"
+            "<org>/<name>[/tree|blob|raw/...]`\n"
+            "  - Git clone URLs (HTTPS or `git@hf.co:...`) and `hf://` URIs\n"
+            "  - Models and datasets only (Spaces and `@revision` pinning are "
+            "rejected; always\n"
+            "    resolves the `main`/latest snapshot).\n"
+            "\n"
+            "stdout / stderr contract (for scripts & AI agents):\n"
+            "  - Non-TTY stdout (pipes, `$(...)`, subprocess capture): `get` "
+            "and `path` print\n"
+            "    ONLY `<snapshot_path>\\n` (single bare line, unquoted).\n"
+            "  - TTY stdout (interactive terminal or PTY): `get` and `path` "
+            "print a labeled,\n"
+            "    shell-quoted block (`Model snapshot path:\\n  '<path>'`). In "
+            "PTY-backed agent\n"
+            "    runners, pipe through `| cat` or capture with `$(...)` to "
+            "get the bare path.\n"
+            "  - `ls` always writes `<type>\\t<repo_id>\\t<size>\\t"
+            "<snapshot_path>\\n` (TSV) to\n"
+            "    stdout, or nothing on stdout (note on stderr, exit 0) when "
+            "the cache is empty.\n"
+            "  - All progress, warnings, and `error: ...` messages go to "
+            "stderr.\n"
+            "\n"
+            "cache resolution & environment:\n"
+            "  Precedence: `--cache-dir DIR` > `HF_HUB_CACHE` > "
+            "`HUGGINGFACE_HUB_CACHE`\n"
+            "  (deprecated) > `$HF_HOME/hub` > "
+            "`$XDG_CACHE_HOME/huggingface/hub` >\n"
+            "  `~/.cache/huggingface/hub` (warns on stderr when falling back "
+            "to default).\n"
+            "  Auth uses `HF_TOKEN` (or saved `hf auth login` token). "
+            "Respects `HF_HUB_OFFLINE=1`.\n"
+            "\n"
+            "exit codes:\n"
+            "  0  success\n"
+            "  1  operational failure (uncached repo, not found, gated, "
+            "low disk space,\n"
+            "     invalid repo id, offline/network error)\n"
+            "  2  CLI argument/usage error\n"
+            "\n"
+            "examples:\n"
+            "  hfcache Qwen/Qwen3.6-27B                        # download/verify, print path\n"
+            "  hfcache org/corpus --type dataset               # skip Hub type auto-detection\n"
+            "  hfcache Qwen/Qwen3.6-27B --cache-dir /data/hf   # direct to a specific cache\n"
+            "  SNAP=$(hfcache path Qwen/Qwen3.6-27B)           # offline lookup, bare path\n"
+            "  hfcache ls --cache-dir /data/hf                 # TSV list of cached snapshots"
         ),
     )
     parser.add_argument(
@@ -108,48 +174,147 @@ def build_parser() -> argparse.ArgumentParser:
 
     get_parser = sub.add_parser(
         "get",
+        formatter_class=fmt,
         help="download (or verify) a repo, then print its snapshot path "
-        "(default command: `hfcache <repo-id>`)",
+        "(default: `hfcache <repo>`)",
+        description=(
+            "Download (or verify/resume) a model or dataset into the HF hub "
+            "cache and print\n"
+            "its snapshot directory path. Checks free disk space against "
+            "remaining bytes\n"
+            "before starting (override with `--force`).\n"
+            "\n"
+            "Stdout: bare `<snapshot_path>\\n` when piped/captured; labeled & "
+            "shell-quoted on a\n"
+            "TTY (use `| cat` in PTY runners for bare output). Progress and "
+            "errors go to stderr."
+        ),
     )
-    get_parser.add_argument("repo_id", help="repo id or huggingface.co URL")
+    get_parser.add_argument(
+        "repo_id",
+        help="repo id (`org/name`), huggingface.co URL, git clone URL, or `hf://` URI",
+    )
     get_parser.add_argument(
         "--type",
         choices=("model", "dataset"),
         default=None,
-        help="skip auto-detection and treat the repo as this type",
+        help="skip Hub auto-detection (also required for cached fallback when HF_HUB_OFFLINE=1)",
     )
+    _add_cache_dir_argument(get_parser)
     get_parser.add_argument(
         "--force",
         action="store_true",
-        help="download even if free disk space appears insufficient",
+        help="attempt download even if free disk space appears insufficient",
     )
 
     path_parser = sub.add_parser(
         "path",
-        help="print the snapshot path of an already-cached repo (no network)",
+        formatter_class=fmt,
+        help="print the snapshot path of an already-cached repo (strictly offline)",
+        description=(
+            "Resolve the local snapshot directory of an already-cached model "
+            "or dataset from\n"
+            "disk without touching the network (never pulls upstream updates; "
+            "matches repo IDs\n"
+            "case-insensitively). Exits 1 if the repo is not cached.\n"
+            "\n"
+            "Stdout: bare `<snapshot_path>\\n` when piped/captured; labeled & "
+            "shell-quoted on a\n"
+            "TTY (use `| cat` in PTY runners for bare output)."
+        ),
     )
-    path_parser.add_argument("repo_id", help="repo id or huggingface.co URL")
     path_parser.add_argument(
-        "--type", choices=("model", "dataset"), default=None
+        "repo_id",
+        help="repo id (`org/name`), huggingface.co URL, git clone URL, or `hf://` URI",
+    )
+    path_parser.add_argument(
+        "--type",
+        choices=("model", "dataset"),
+        default=None,
+        help="restrict lookup to this repo type (by default checks model, then dataset)",
+    )
+    _add_cache_dir_argument(path_parser)
+
+    ls_parser = sub.add_parser(
+        "ls",
+        formatter_class=fmt,
+        help="list every cached repo as TSV (`type\\trepo_id\\tsize\\tsnapshot_path`)",
+        description=(
+            "Scan the local hub cache (offline) and print one tab-separated "
+            "line per cached\n"
+            "repo on stdout:\n"
+            "  <repo_type>\\t<repo_id>\\t<size_on_disk>\\t<snapshot_path>\n"
+            "\n"
+            "If the cache is empty or does not exist yet, stdout is empty, a "
+            "note is printed\n"
+            "to stderr, and the command exits 0. Corrupted cache entries are "
+            "reported on stderr."
+        ),
+    )
+    _add_cache_dir_argument(ls_parser)
+    return parser
+
+
+def _add_cache_dir_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--cache-dir",
+        metavar="DIR",
+        default=None,
+        help="use DIR as the hub cache instead of the configured location "
+        "(HF_HUB_CACHE / HF_HOME / ...); created if missing. Pass the same "
+        "DIR to `path` and `ls` to find what was downloaded there",
     )
 
-    sub.add_parser("ls", help="list every cached repo with its snapshot path")
-    return parser
+
+def _normalize_argv(argv: "list[str]") -> "list[str]":
+    """Route pre-command flags and implicit `get` into subparser order.
+
+    `hfcache <repo-id>`, `hfcache --type dataset <repo-id>`, and
+    `hfcache --cache-dir DIR ls` all work by locating the first positional
+    token: if it names a subcommand, move it to the front; otherwise insert
+    `get`.
+    """
+    if not argv or argv[0] in TOP_LEVEL_FLAGS:
+        return argv
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            break
+        if token in VALUE_FLAGS:
+            i += 2
+            continue
+        if token.startswith("-"):
+            i += 1
+            continue
+        if token in COMMANDS:
+            return [token, *argv[:i], *argv[i + 1 :]]
+        return ["get", *argv]
+    return ["get", *argv]
 
 
 def main(argv: "list[str] | None" = None) -> int:
     argv = list(sys.argv[1:]) if argv is None else list(argv)
-    # `hfcache <repo-id> ...` and `hfcache --type dataset <repo-id>` are both
-    # implicit `get`; only real subcommands and top-level flags pass through.
-    if argv and argv[0] not in COMMANDS and argv[0] not in TOP_LEVEL_FLAGS:
-        argv.insert(0, "get")
+    argv = _normalize_argv(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help(sys.stderr)
         return 1
 
-    cache_dir, source = resolve_cache()
+    if args.cache_dir is not None:
+        if not args.cache_dir.strip():
+            print("error: --cache-dir cannot be empty", file=sys.stderr)
+            return 1
+        # Expand ~ and $VAR, collapse .. segments, and make absolute (without
+        # chasing symlinks) so the printed snapshot path is valid from anywhere.
+        expanded = os.path.expandvars(os.path.expanduser(args.cache_dir))
+        cache_dir = Path(os.path.abspath(expanded))
+        source = "--cache-dir"
+        cache_flag = f" --cache-dir {_quote_arg(str(cache_dir))}"
+    else:
+        cache_dir, source = resolve_cache()
+        cache_flag = ""
     for warning in config_warnings(cache_dir, source):
         print(f"warning: {warning}", file=sys.stderr)
 
@@ -165,7 +330,7 @@ def main(argv: "list[str] | None" = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        if "@" in repo_id:
+        if "@" in repo_id and ":" not in repo_id:
             print(
                 f"error: revision pinning ({repo_id!r}) is not supported; "
                 "pass the plain repo id — hfcache always resolves the latest "
@@ -183,8 +348,16 @@ def main(argv: "list[str] | None" = None) -> int:
             return 1
         repo_type = args.type or hinted_type
         if args.command == "path":
-            return _cmd_path(cache_dir, repo_id, repo_type)
-        return _cmd_get(cache_dir, repo_id, repo_type, force=args.force)
+            return _cmd_path(
+                cache_dir, repo_id, repo_type, cache_flag=cache_flag
+            )
+        return _cmd_get(
+            cache_dir,
+            repo_id,
+            repo_type,
+            force=args.force,
+            cache_flag=cache_flag,
+        )
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130
@@ -203,8 +376,45 @@ def format_bytes(count: float) -> str:
     return f"{count:.1f} PB"
 
 
+def quote_path(path: str) -> str:
+    """Wrap path in quotes that paste cleanly into the platform's shells."""
+    if os.name == "nt":
+        return '"' + path.replace('"', '""') + '"'
+    return "'" + path.replace("'", "'\\''") + "'"
+
+
+def _quote_arg(value: str) -> str:
+    """Quote a CLI argument for display only when it needs shell quoting."""
+    if any(ch.isspace() or ch in "\"'" for ch in value):
+        return quote_path(value)
+    return value
+
+
+def print_result(repo_type: str, snapshot: "str | Path") -> None:
+    """Print the snapshot path as the final output.
+
+    Captured or piped stdout (`$(hfcache ...)`, `| xargs`) gets the bare
+    path. On a terminal the path is set apart from the download progress
+    above it: a blank line, a label, then the path alone on its own line,
+    shell-quoted so it can be copied and pasted into a shell as-is.
+    """
+    if not sys.stdout.isatty():
+        print(snapshot)
+        return
+    # Progress bars write to stderr; get them out before the result so
+    # nothing can land after (or interleave with) the path.
+    sys.stderr.flush()
+    label = f"{repo_type.capitalize()} snapshot path:"
+    print(f"\n{label}\n  {quote_path(str(snapshot))}\n")
+
+
 def _space_note(
-    cache_dir: Path, repo_id: str, repo_type: str, total: "int | None"
+    cache_dir: Path,
+    repo_id: str,
+    repo_type: str,
+    total: "int | None",
+    commit: "str | None" = None,
+    file_blobs: "dict[str, str] | None" = None,
 ) -> "tuple[str, str | None]":
     """(stderr note, error) for the pre-download disk-space check.
 
@@ -213,7 +423,10 @@ def _space_note(
     """
     if total is None:
         return "", None
-    remaining = max(0, total - blob_bytes(cache_dir, repo_type, repo_id))
+    already = blob_bytes(
+        cache_dir, repo_type, repo_id, commit=commit, file_blobs=file_blobs
+    )
+    remaining = max(0, total - already)
     free = free_bytes(cache_dir)
     if free is None:
         return "", None
@@ -228,22 +441,33 @@ def _space_note(
 
 
 def _cmd_get(
-    cache_dir: Path, repo_id: str, repo_type: "str | None", force: bool = False
+    cache_dir: Path,
+    repo_id: str,
+    repo_type: "str | None",
+    force: bool = False,
+    cache_flag: str = "",
 ) -> int:
     requested = repo_id
     try:
         if repo_type is None:
             repo_type, repo_id = detect_repo_type(repo_id)
-        canonical, total = repo_metadata(repo_id, repo_type)
-        if canonical:
-            repo_id = canonical
+        meta = repo_metadata(repo_id, repo_type)
+        if meta.repo_id:
+            repo_id = meta.repo_id
         if repo_id != requested:
             print(
                 f"warning: {requested} is known on the Hub as {repo_id}; "
                 "using the canonical id to avoid a duplicate cache folder",
                 file=sys.stderr,
             )
-        note, space_error = _space_note(cache_dir, repo_id, repo_type, total)
+        note, space_error = _space_note(
+            cache_dir,
+            repo_id,
+            repo_type,
+            meta.total_bytes,
+            commit=meta.commit,
+            file_blobs=meta.file_blobs,
+        )
         if space_error and not force:
             print(f"error: {space_error}", file=sys.stderr)
             return 1
@@ -253,22 +477,27 @@ def _cmd_get(
         )
         snapshot = download(repo_id, repo_type, cache_dir)
     except HfcacheError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc.format(cache_flag)}", file=sys.stderr)
         return 1
-    print(snapshot)
+    print_result(repo_type, snapshot)
     return 0
 
 
-def _cmd_path(cache_dir: Path, repo_id: str, repo_type: "str | None") -> int:
+def _cmd_path(
+    cache_dir: Path,
+    repo_id: str,
+    repo_type: "str | None",
+    cache_flag: str = "",
+) -> int:
     found = find_snapshot(cache_dir, repo_id, repo_type)
     if found is None:
         print(
             f"error: {repo_id} is not in the cache at {cache_dir}\n"
-            f"       run `hfcache {repo_id}` to download it",
+            f"       run `hfcache {repo_id}{cache_flag}` to download it",
             file=sys.stderr,
         )
         return 1
-    snapshot = found[1]
+    repo_type, snapshot = found
     try:
         empty = not any(snapshot.iterdir())
     except OSError:
@@ -276,10 +505,11 @@ def _cmd_path(cache_dir: Path, repo_id: str, repo_type: "str | None") -> int:
     if empty:
         print(
             f"warning: the cached snapshot of {repo_id} is empty — the "
-            f"download may have been interrupted; re-run `hfcache {repo_id}`",
+            f"download may have been interrupted; re-run "
+            f"`hfcache {repo_id}{cache_flag}`",
             file=sys.stderr,
         )
-    print(snapshot)
+    print_result(repo_type, snapshot)
     return 0
 
 
