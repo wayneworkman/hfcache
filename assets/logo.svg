@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 288 120" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">hfcache — cache it, get the exact snapshot path</title>
+  <style>
+    .wordmark {
+      fill: #232b34;
+      font: 600 36px ui-monospace, "SF Mono", "Cascadia Mono", Consolas,
+        "DejaVu Sans Mono", monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      .wordmark { fill: #e6edf3; }
+      .window { stroke: #4a5665; }
+    }
+  </style>
+  <!-- terminal tile: two dim stderr lines, then the bright last line on
+       stdout — the exact snapshot path, behind the prompt chevron -->
+  <rect class="window" x="10" y="16" width="96" height="88" rx="16"
+    fill="#242b35" stroke="#3a4450" stroke-width="2"/>
+  <rect x="28" y="36.5" width="34" height="7" rx="3.5" fill="#5c6875"/>
+  <rect x="28" y="56.5" width="50" height="7" rx="3.5" fill="#5c6875"/>
+  <path d="M28 72 l9 8 -9 8" fill="none" stroke="#f2a11c" stroke-width="4"
+    stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="45" y="76.5" width="43" height="7" rx="3.5" fill="#f2a11c"/>
+  <text class="wordmark" x="124" y="73" textLength="150"
+    lengthAdjust="spacingAndGlyphs">hfcache</text>
+</svg>
